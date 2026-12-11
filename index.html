@@ -358,7 +358,7 @@ button.move-cell:hover{background:rgba(255,255,255,.08)}
       <input class="field" id="linkInput" type="url" inputmode="url" autocomplete="off"
              placeholder="https://www.chess.com/game/live/123456789">
       <button class="big-btn" id="linkBtn">Review this game</button>
-      <p class="hint">Paste the link from Chess.com's Share button. If Chess.com blocks the fetch, the Username tab always works.</p>
+      <p class="hint">Paste the link from Chess.com's Share button and the coach will fetch the game.</p>
       <div class="error-box" id="linkError" hidden></div>
     </div>
 
@@ -1845,56 +1845,81 @@ async function loadArchiveMonth(){
   $("olderBtn").hidden = userState.archiveIdx <= 0;
 }
 
-/* --- game link flow: best-effort, Chess.com may CORS-block it --- */
-function findPgnInText(text){
-  const m = text.match(/\[Event\s[\s\S]*?(?:1-0|0-1|1\/2-1\/2|\*)\s*"?\s*\}?\s*$/);
-  if(m) return m[0].replace(/\\n/g, "\n").replace(/\\"/g, '"');
-  try{
-    const json = JSON.parse(text);
-    let found = null;
-    (function walk(o){
-      if(found || !o || typeof o !== "object") return;
-      for(const k in o){
-        if(typeof o[k] === "string" && o[k].includes("[Event")){ found = o[k]; return; }
-        walk(o[k]);
-      }
-    })(json);
-    return found;
-  }catch(e){ return null; }
+/* --- game link flow: via api.ekkman.xyz proxy (Chess.com blocks direct
+       browser fetches with CORS; the proxy returns TCN moves + headers) --- */
+const TCN_ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!?{~}(^)[_]@#$,./&-*++=";
+const TCN_PROMO = "qnrbkp";
+function tcnSquare(idx){ return TCN_ALPHABET[idx % 8] + (Math.floor(idx / 8) + 1); }
+function decodeTcn(tcn){
+  const moves = [];
+  for(let i = 0; i + 1 < tcn.length; i += 2){
+    let from = TCN_ALPHABET.indexOf(tcn[i]);
+    let to = TCN_ALPHABET.indexOf(tcn[i + 1]);
+    if(from < 0 || to < 0 || from > 63) throw new Error("Could not decode that game's moves.");
+    let promotion = "";
+    if(to > 63){
+      promotion = TCN_PROMO[Math.floor((to - 64) / 3)];
+      const offset = ((to - 1) % 3) - 1;
+      to = from + (from < 16 ? -8 : 8) + offset;
+    }
+    moves.push({from: tcnSquare(from), to: tcnSquare(to), promotion});
+  }
+  return moves;
+}
+function pgnFromProxyGame(data){
+  const headers = data.pgnHeaders || {};
+  const startFen = headers.FEN && headers.SetUp === "1" ? headers.FEN : undefined;
+  const chess = startFen ? new Chess(startFen) : new Chess();
+  const sans = [];
+  for(const mv of decodeTcn(data.moveList)){
+    const played = chess.move({from: mv.from, to: mv.to, promotion: mv.promotion || "q"});
+    if(!played) throw new Error("Could not decode that game's moves.");
+    sans.push(played.san);
+  }
+  if(!sans.length) throw new Error("That game has no moves yet.");
+  const result = headers.Result || "*";
+  const tagOrder = ["Event","Site","Date","White","Black","Result","ECO","WhiteElo","BlackElo","TimeControl","Termination","SetUp","FEN"];
+  const tags = tagOrder
+    .filter(k => headers[k] !== undefined && headers[k] !== "")
+    .map(k => `[${k} "${String(headers[k]).replace(/"/g, "'")}"]`)
+    .join("\n");
+  let movetext = "";
+  sans.forEach((san, i) => {
+    if(i % 2 === 0) movetext += (i / 2 + 1) + ". ";
+    movetext += san + " ";
+  });
+  return { pgn: tags + "\n\n" + movetext + result, headers };
 }
 async function reviewFromLink(){
   const raw = $("linkInput").value.trim();
   showError("linkError", "");
-  const idMatch = raw.match(/(\d{6,})/);
+  const linkMatch = raw.match(/chess\.com\/game\/(live|daily)\/(\d{6,15})/i);
+  const idMatch = raw.match(/(\d{6,15})/);
   if(!raw || !idMatch){
     showError("linkError", "That doesn't look like a Chess.com game link. It should look like chess.com/game/live/123456789.");
     return;
   }
-  const id = idMatch[1];
+  const type = linkMatch ? linkMatch[1].toLowerCase() : "live";
+  const id = linkMatch ? linkMatch[2] : idMatch[1];
   const btn = $("linkBtn");
   btn.disabled = true; btn.textContent = "Fetching game…";
-  const endpoints = [
-    `https://www.chess.com/callback/live/game/${id}`,
-    `https://www.chess.com/callback/daily/game/${id}`,
-    `https://api.chess.com/pub/game/${id}`
-  ];
-  let pgn = null;
-  for(const url of endpoints){
-    try{
-      const res = await fetch(url);
-      if(!res.ok) continue;
-      pgn = findPgnInText(await res.text());
-      if(pgn) break;
-    }catch(e){ /* CORS or network — try next */ }
-  }
-  btn.disabled = false; btn.textContent = "Review this game";
-  if(pgn){
-    startReview(pgn).catch(err => showError("linkError", err.message));
-  } else {
+  try{
+    const res = await fetch(`https://api.ekkman.xyz/game/${type}/${id}`, {
+      headers: {"Accept": "application/json"}
+    });
+    const data = await res.json().catch(() => null);
+    if(!res.ok || !data || !data.moveList)
+      throw new Error((data && data.error) || "Could not fetch that game.");
+    const {pgn, headers} = pgnFromProxyGame(data);
+    const me = (localStorage.getItem("cgc-username") || "").toLowerCase();
+    const orientation = me && headers.Black && headers.Black.toLowerCase() === me ? "b" : "w";
+    await startReview(pgn, {orientation});
+  }catch(e){
     showError("linkError",
-      "Chess.com blocked fetching that link directly (this happens often). " +
-      "Use the Username tab to pick the game from your list instead — that always works — " +
-      "or open the game on Chess.com, copy its PGN, and paste it in the PGN tab.");
+      (e.message && e.message.includes("not found") ? e.message + " " : "Could not fetch that game link. ") +
+      "Check the link, or use the Username tab to pick the game from your list instead.");
+  }finally{
+    btn.disabled = false; btn.textContent = "Review this game";
   }
 }
 
